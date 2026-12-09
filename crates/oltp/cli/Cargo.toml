@@ -1,0 +1,12 @@
+[package]
+name = "oltp-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "sqlengine"
+path = "src/main.rs"
+
+[dependencies]
+owo-colors = "4.4.2"
+rustyline = { version = "19.0.0", features = ["derive"] }

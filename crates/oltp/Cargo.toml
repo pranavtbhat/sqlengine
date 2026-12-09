@@ -1,0 +1,6 @@
+[package]
+name = "oltp"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
