@@ -9,6 +9,7 @@ use rustyline::{Completer, Config, Editor, Helper, Hinter, Validator};
 
 const PROMPT: &str = "sql> ";
 const HISTORY_FILE: &str = ".sqlengine_history";
+const DATA_DIR: &str = ".sqlengine";
 
 #[derive(Helper, Completer, Hinter, Validator)]
 struct ReplHelper {
@@ -35,6 +36,14 @@ fn history_path() -> Option<PathBuf> {
 }
 
 fn main() -> rustyline::Result<()> {
+    let rt = tokio::runtime::Runtime::new().expect("failed to create tokio runtime");
+    rt.block_on(async_main())
+}
+
+async fn async_main() -> rustyline::Result<()> {
+    let mut engine = oltp::Engine::bootstrap(DATA_DIR)
+        .await
+        .expect("failed to bootstrap sql engine");
     let config = Config::builder().auto_add_history(true).build();
     let mut rl = Editor::with_config(config)?;
     rl.set_helper(Some(ReplHelper {
@@ -69,9 +78,13 @@ fn main() -> rustyline::Result<()> {
                         println!("  {}  Print this list of commands", "help".bold());
                         println!("  {}  Exit the REPL", "exit".bold());
                     }
-                    _ => {
-                        println!("{}", "not implemented".yellow());
-                    }
+                    _ => match engine.execute_sql(trimmed).await {
+                        Ok(value) => match serde_json::to_string_pretty(&value) {
+                            Ok(pretty) => println!("{pretty}"),
+                            Err(err) => eprintln!("{} {err}", "error:".red().bold()),
+                        },
+                        Err(err) => eprintln!("{} {err}", "error:".red().bold()),
+                    },
                 }
             }
             Err(ReadlineError::Interrupted) => {
@@ -86,6 +99,10 @@ fn main() -> rustyline::Result<()> {
                 break;
             }
         }
+    }
+
+    if let Err(err) = engine.shutdown().await {
+        eprintln!("{} {err}", "error:".red().bold());
     }
 
     if let Some(ref path) = hist_path {
