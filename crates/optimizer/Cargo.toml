@@ -1,0 +1,7 @@
+[package]
+name = "optimizer"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+sema = { path = "../sema" }

@@ -1,0 +1,10 @@
+[package]
+name = "sema"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+schema = { path = "../schema" }
+serde.workspace = true
+sqlparser.workspace = true
+thiserror.workspace = true

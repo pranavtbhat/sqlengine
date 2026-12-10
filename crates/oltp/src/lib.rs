@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use dashmap::DashMap;
 use schema::Db;
+use sema::Bind;
 use serde::Serialize;
 use serde_json::Value;
 use sqlparser::ast::Statement;
@@ -17,6 +18,8 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error("serialization error: {0}")]
     Serde(#[from] serde_json::Error),
+    #[error("semantic error: {0}")]
+    Sema(#[from] sema::Error),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -56,13 +59,31 @@ impl Engine {
         Ok(())
     }
 
+    pub fn dump_ast(&self, sql: &str) -> Result<String> {
+        let parsed = parse(sql)?;
+        Ok(format!("{parsed:#?}"))
+    }
+
+    pub fn dump_sema(&self, sql: &str) -> Result<String> {
+        let parsed = parse(sql)?;
+        let bound: Vec<sema::Statement> = parsed
+            .into_iter()
+            .map(Bind::bind)
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(format!("{bound:#?}"))
+    }
+
     pub async fn execute_sql(&mut self, sql: &str) -> Result<Value> {
         let parsed = parse(sql)?;
+        let mut last = Value::Null;
 
-        match &parsed[0] {
-            Statement::CreateTable(_ct) => todo!(),
-            _ => panic!("Cannot yet execute: {:#?}", parsed),
+        for stmt in parsed {
+            let bound = stmt.bind()?;
+            let optimized = optimizer::optimize(bound);
+            last = execute::execute(optimized).await;
         }
+
+        Ok(last)
     }
 }
 

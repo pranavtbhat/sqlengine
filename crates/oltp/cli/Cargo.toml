@@ -8,6 +8,7 @@ name = "sqlengine"
 path = "src/main.rs"
 
 [dependencies]
+clap = { version = "4", features = ["derive"] }
 oltp = { path = ".." }
 owo-colors = "4.4.2"
 rustyline = { version = "19.0.0", features = ["derive"] }

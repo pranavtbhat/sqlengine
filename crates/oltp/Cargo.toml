@@ -5,9 +5,12 @@ edition.workspace = true
 
 [dependencies]
 dashmap.workspace = true
+execute = { path = "../execute" }
+optimizer = { path = "../optimizer" }
 schema = { path = "../schema" }
+sema = { path = "../sema" }
 serde.workspace = true
 serde_json.workspace = true
-sqlparser = "0.64.0"
-thiserror = "2.0.21"
+sqlparser.workspace = true
+thiserror.workspace = true
 tokio.workspace = true

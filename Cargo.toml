@@ -1,9 +1,12 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/execute",
     "crates/oltp",
     "crates/oltp/cli",
+    "crates/optimizer",
     "crates/schema",
+    "crates/sema",
 ]
 
 [workspace.package]
@@ -14,4 +17,6 @@ edition = "2024"
 dashmap = { version = "6", features = ["serde"] }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1.0.157"
+sqlparser = "0.64.0"
+thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["full"] }
