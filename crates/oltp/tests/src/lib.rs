@@ -52,7 +52,7 @@ mod tests {
 
         assert!(engine.schemas().0.contains_key("app"));
         assert_eq!(
-            engine.current_db().map(|db| db.name.as_str()),
+            engine.current_db().map(|db| db.schema.name.as_str()),
             Some("app")
         );
 
@@ -95,7 +95,7 @@ mod tests {
         );
 
         let db = engine.current_db().expect("expected current_db");
-        let table = db.tables.get("users").expect("expected users table");
+        let table = db.schema.tables.get("users").expect("expected users table");
         assert_eq!(table.name, "users");
         assert_eq!(table.columns.len(), 3);
         assert_eq!(table.columns[0].name, "name");
@@ -159,7 +159,7 @@ mod tests {
         assert!(exec_err(&mut engine, "CREATE TABLE bad_null2 (x INT DEFAULT NULL NOT NULL);").await);
 
         let db = engine.current_db().expect("expected current_db");
-        let table = db.tables.get("items").expect("expected items table");
+        let table = db.schema.tables.get("items").expect("expected items table");
         assert_eq!(
             table.columns[1].options,
             vec![ColumnOption::Default(data::Value::Bool(true))]
@@ -225,5 +225,240 @@ mod tests {
             .expect("re-bootstrap failed");
         let reloaded_db = reloaded.schemas().0.get("app").expect("expected app db");
         assert!(!reloaded_db.tables.contains_key("users"));
+    }
+
+    #[tokio::test]
+    async fn show_databases_returns_table() {
+        let mem_fs = Arc::new(MemoryFs::new());
+        let mut engine = Engine::bootstrap("test_db", mem_fs)
+            .await
+            .expect("bootstrap failed");
+
+        assert!(exec_err(&mut engine, "SHOW TERSE DATABASES;").await);
+
+        assert!(
+            exec_ok(
+                &mut engine,
+                "CREATE DATABASE alpha;
+                 USE alpha;
+                 CREATE TABLE users (id INT);
+                 CREATE TABLE orders (id INT);
+                 CREATE DATABASE beta;",
+            )
+            .await
+        );
+
+        let mut results = exec_all(&mut engine, "SHOW DATABASES;").await;
+        assert_eq!(results.len(), 1);
+        match results.pop().unwrap() {
+            ExecutionResult::Table(table) => {
+                let expected = "\
++----------+---------------+
+| database | tables        |
++----------+---------------+
+| alpha    | orders, users |
+| beta     |               |
++----------+---------------+";
+                assert_eq!(table.to_string(), expected);
+            }
+            _ => panic!("expected ExecutionResult::Table"),
+        }
+    }
+
+    #[tokio::test]
+    async fn show_tables_returns_table() {
+        let mem_fs = Arc::new(MemoryFs::new());
+        let mut engine = Engine::bootstrap("test_db", mem_fs)
+            .await
+            .expect("bootstrap failed");
+
+        // SHOW TABLES without a selected database should fail.
+        assert!(exec_err(&mut engine, "SHOW TABLES;").await);
+        // Options are not supported.
+        assert!(exec_err(&mut engine, "SHOW FULL TABLES;").await);
+        assert!(exec_err(&mut engine, "SHOW TABLES FROM app;").await);
+
+        assert!(
+            exec_ok(
+                &mut engine,
+                "CREATE DATABASE app;
+                 USE app;
+                 CREATE TABLE users (id INT, name VARCHAR(32) NOT NULL);
+                 CREATE TABLE orders (order_id INT);",
+            )
+            .await
+        );
+
+        let mut results = exec_all(&mut engine, "SHOW TABLES;").await;
+        assert_eq!(results.len(), 1);
+        match results.pop().unwrap() {
+            ExecutionResult::Table(table) => {
+                let expected = "\
++--------+------------+----------+
+| name   | type       | columns  |
++--------+------------+----------+
+| orders | BASE TABLE | order_id |
+| users  | BASE TABLE | id, name |
++--------+------------+----------+";
+                assert_eq!(table.to_string(), expected);
+            }
+            _ => panic!("expected ExecutionResult::Table"),
+        }
+    }
+
+    #[tokio::test]
+    async fn table_rows_persist_as_jsonl_across_restart() {
+        use fs::Filesystem;
+        use std::path::Path;
+
+        let mem_fs = Arc::new(MemoryFs::new());
+        let mut engine = Engine::bootstrap("test_db", mem_fs.clone())
+            .await
+            .expect("bootstrap failed");
+
+        assert!(
+            exec_ok(
+                &mut engine,
+                "CREATE DATABASE app;
+                 USE app;
+                 CREATE TABLE items (id INT, label VARCHAR(16));",
+            )
+            .await
+        );
+        let items_schema = engine
+            .current_db()
+            .unwrap()
+            .schema
+            .tables
+            .get("items")
+            .unwrap()
+            .clone();
+        engine.shutdown().await.expect("shutdown failed");
+
+        // Empty table should be dumped as an empty file in the storage directory.
+        let table_path = Path::new("test_db").join("app").join("items");
+        let empty_bytes = mem_fs.read(&table_path).await.expect("expected items file");
+        assert!(empty_bytes.is_empty());
+
+        // Seed JSONL rows and verify bootstrap loads them into the table.
+        let mut seeded = data::Table::new(items_schema);
+        seeded
+            .push_validated(data::Record::new(vec![
+                data::Value::Int(1),
+                data::Value::VarChar("widget".to_string()),
+            ]))
+            .unwrap();
+        seeded
+            .push_validated(data::Record::new(vec![
+                data::Value::Int(2),
+                data::Value::Null,
+            ]))
+            .unwrap();
+        let seeded_bytes = seeded.to_jsonl().unwrap();
+        mem_fs.write(&table_path, &seeded_bytes).await.unwrap();
+
+        let mut reloaded = Engine::bootstrap("test_db", mem_fs.clone())
+            .await
+            .expect("re-bootstrap failed");
+        assert!(exec_ok(&mut reloaded, "USE app;").await);
+        let db = reloaded.current_db().expect("expected current_db");
+        let items = db.tables.get("items").expect("expected items table");
+        assert_eq!(items.lock().unwrap().rows(), seeded.rows());
+        drop(items);
+
+        reloaded.shutdown().await.expect("second shutdown failed");
+        let persisted_bytes = mem_fs.read(&table_path).await.unwrap();
+        assert_eq!(persisted_bytes, seeded_bytes);
+    }
+
+    #[tokio::test]
+    async fn insert_appends_validated_rows_and_persists() {
+        let mem_fs = Arc::new(MemoryFs::new());
+        let mut engine = Engine::bootstrap("test_db", mem_fs.clone())
+            .await
+            .expect("bootstrap failed");
+
+        assert!(
+            exec_ok(
+                &mut engine,
+                "CREATE DATABASE app;
+                 USE app;
+                 CREATE TABLE users (
+                     id INT NOT NULL,
+                     name VARCHAR(16),
+                     active BOOLEAN DEFAULT true
+                 );
+                 INSERT INTO users VALUES (1, 'alice', false);
+                 INSERT INTO users (name, id) VALUES ('bob', 2), (NULL, 3);",
+            )
+            .await
+        );
+
+        let expected_rows = vec![
+            data::Record::new(vec![
+                data::Value::Int(1),
+                data::Value::VarChar("alice".to_string()),
+                data::Value::Bool(false),
+            ]),
+            data::Record::new(vec![
+                data::Value::Int(2),
+                data::Value::VarChar("bob".to_string()),
+                data::Value::Bool(true),
+            ]),
+            data::Record::new(vec![
+                data::Value::Int(3),
+                data::Value::Null,
+                data::Value::Bool(true),
+            ]),
+        ];
+
+        {
+            let db = engine.current_db().expect("expected current_db");
+            let users = db.tables.get("users").expect("expected users table");
+            assert_eq!(users.lock().unwrap().rows(), expected_rows.as_slice());
+        }
+
+        engine.shutdown().await.expect("shutdown failed");
+
+        let mut reloaded = Engine::bootstrap("test_db", mem_fs)
+            .await
+            .expect("re-bootstrap failed");
+        assert!(exec_ok(&mut reloaded, "USE app;").await);
+        let db = reloaded.current_db().expect("expected current_db");
+        let users = db.tables.get("users").expect("expected users table");
+        assert_eq!(users.lock().unwrap().rows(), expected_rows.as_slice());
+    }
+
+    #[tokio::test]
+    async fn select_star_returns_table() {
+        let mem_fs = Arc::new(MemoryFs::new());
+        let mut engine = Engine::bootstrap("test_db", mem_fs)
+            .await
+            .expect("bootstrap failed");
+
+        assert!(
+            exec_ok(
+                &mut engine,
+                "CREATE DATABASE app;
+                 USE app;
+                 CREATE TABLE users (id INT NOT NULL, name VARCHAR(16));
+                 INSERT INTO users VALUES (1, 'alice'), (2, 'bob');",
+            )
+            .await
+        );
+
+        let stmts = oltp::parse("SELECT * FROM users;").unwrap();
+        let res = engine.execute_sql(stmts.into_iter().next().unwrap()).await;
+        match res {
+            ExecutionResult::Table(table) => {
+                let rendered = table.to_string();
+                assert!(rendered.contains("id"), "unexpected output:\n{rendered}");
+                assert!(rendered.contains("name"), "unexpected output:\n{rendered}");
+                assert!(rendered.contains("alice"), "unexpected output:\n{rendered}");
+                assert!(rendered.contains("bob"), "unexpected output:\n{rendered}");
+            }
+            ExecutionResult::Ok => panic!("expected Table result, got Ok"),
+            ExecutionResult::Error(err) => panic!("unexpected error: {err}"),
+        }
     }
 }

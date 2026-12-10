@@ -4,7 +4,10 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+common = { path = "../../common" }
+dashmap.workspace = true
+data = { path = "../../data" }
+oltp-common = { path = "../common" }
 schema = { path = "../../schema" }
 sema = { path = "../../sema" }
-serde_json.workspace = true
 thiserror.workspace = true

@@ -6,8 +6,11 @@ edition.workspace = true
 [dependencies]
 async-trait.workspace = true
 common = { path = "../common" }
+dashmap.workspace = true
+data = { path = "../data" }
 execute = { path = "execute" }
 fs = { path = "../fs" }
+oltp-common = { path = "common" }
 optimizer = { path = "optimizer" }
 schema = { path = "../schema" }
 sema = { path = "../sema" }

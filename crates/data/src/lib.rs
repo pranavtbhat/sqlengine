@@ -1,12 +1,20 @@
+mod validate;
+
 use std::fmt;
 use std::sync::Arc;
 
 pub use schema::{Date, Time, Timestamp, Value};
+use serde::{Deserialize, Serialize};
+pub use validate::{ValidationError, validate};
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Record(Vec<Value>);
 
 impl Record {
+    pub fn new(values: Vec<Value>) -> Self {
+        Self(values)
+    }
+
     pub fn new_with_defaults(table: &schema::Table) -> Self {
         let values = table
             .columns
@@ -30,14 +38,52 @@ impl Record {
     }
 }
 
+#[derive(Clone)]
 pub struct Table {
-    schema: Arc<schema::Table>,
+    pub schema: Arc<schema::Table>,
     storage: Vec<Record>,
 }
 
 impl Table {
     pub fn new(schema: Arc<schema::Table>) -> Self {
-        Self { schema, storage: Vec::new() }
+        Self {
+            schema,
+            storage: Vec::new(),
+        }
+    }
+
+    pub fn push_validated(&mut self, record: Record) -> Result<(), ValidationError> {
+        validate::validate(&self.schema, &record)?;
+        self.storage.push(record);
+        Ok(())
+    }
+
+    pub fn schema(&self) -> &Arc<schema::Table> {
+        &self.schema
+    }
+
+    pub fn rows(&self) -> &[Record] {
+        &self.storage
+    }
+
+    pub fn to_jsonl(&self) -> Result<Vec<u8>, serde_json::Error> {
+        let mut buf = Vec::new();
+        for record in &self.storage {
+            serde_json::to_writer(&mut buf, record)?;
+            buf.push(b'\n');
+        }
+        Ok(buf)
+    }
+
+    pub fn from_jsonl(schema: Arc<schema::Table>, bytes: &[u8]) -> Result<Self, serde_json::Error> {
+        let mut storage = Vec::new();
+        for line in bytes.split(|&b| b == b'\n') {
+            if line.iter().all(|b| b.is_ascii_whitespace()) {
+                continue;
+            }
+            storage.push(serde_json::from_slice(line)?);
+        }
+        Ok(Self { schema, storage })
     }
 }
 
@@ -182,5 +228,34 @@ mod tests {
 | 1000 | NULL  | false |
 +------+-------+-------+";
         assert_eq!(table.to_string(), expected);
+    }
+
+    #[test]
+    fn jsonl_round_trip() {
+        let schema = sample_schema();
+        let mut table = Table::new(Arc::clone(&schema));
+        assert_eq!(table.to_jsonl().unwrap(), b"");
+
+        table
+            .push_validated(Record::new(vec![
+                Value::Int(1),
+                Value::Text("hello".to_string()),
+                Value::Bool(true),
+            ]))
+            .unwrap();
+        table
+            .push_validated(Record::new(vec![
+                Value::Int(2),
+                Value::Null,
+                Value::Bool(false),
+            ]))
+            .unwrap();
+
+        let bytes = table.to_jsonl().unwrap();
+        let lines: Vec<&str> = std::str::from_utf8(&bytes).unwrap().lines().collect();
+        assert_eq!(lines.len(), 2);
+
+        let reloaded = Table::from_jsonl(schema, &bytes).unwrap();
+        assert_eq!(reloaded.rows(), table.rows());
     }
 }

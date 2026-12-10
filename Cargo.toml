@@ -3,9 +3,10 @@ resolver = "3"
 members = [
     "crates/cli",
     "crates/common",
+    "crates/data",
     "crates/fs",
     "crates/oltp",
-    "crates/oltp/data",
+    "crates/oltp/common",
     "crates/oltp/execute",
     "crates/oltp/optimizer",
     "crates/oltp/tests",

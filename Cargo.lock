@@ -208,6 +208,9 @@ name = "data"
 version = "0.1.0"
 dependencies = [
  "schema",
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]
@@ -236,9 +239,12 @@ checksum = "0b5343afd4a8365a643ac588dab4cf234a190c7f6c88c9f6dd6ffe00837661b7"
 name = "execute"
 version = "0.1.0"
 dependencies = [
+ "common",
+ "dashmap",
+ "data",
+ "oltp-common",
  "schema",
  "sema",
- "serde_json",
  "thiserror",
 ]
 
@@ -364,8 +370,11 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "common",
+ "dashmap",
+ "data",
  "execute",
  "fs",
+ "oltp-common",
  "optimizer",
  "schema",
  "sema",
@@ -374,6 +383,15 @@ dependencies = [
  "sqlparser",
  "thiserror",
  "tokio",
+]
+
+[[package]]
+name = "oltp-common"
+version = "0.1.0"
+dependencies = [
+ "dashmap",
+ "data",
+ "schema",
 ]
 
 [[package]]

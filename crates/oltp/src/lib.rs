@@ -1,10 +1,12 @@
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 pub use common::{BoxError, ExecutionResult, SqlEngine};
+use dashmap::DashMap;
 use fs::Filesystem;
-use schema::{Db, Schemas};
+use oltp_common::Db;
+use schema::Schemas;
 use sema::Bind;
 use serde::Serialize;
 use sqlparser::ast::Statement;
@@ -43,6 +45,8 @@ pub struct Engine {
     fs: Arc<dyn Filesystem>,
     schemas: Arc<Schemas>,
     #[serde(skip)]
+    dbs: Arc<DashMap<String, Arc<Db>>>,
+    #[serde(skip)]
     current_db: Option<Arc<Db>>,
 }
 
@@ -55,10 +59,42 @@ impl Engine {
             Err(err) => return Err(err.into()),
         };
 
+        let dbs = Arc::new(DashMap::new());
+        let schema_dbs: Vec<(String, Arc<schema::Db>)> = schemas
+            .0
+            .iter()
+            .map(|entry| (entry.key().clone(), Arc::clone(entry.value())))
+            .collect();
+
+        for (db_name, schema_db) in schema_dbs {
+            let db = Db::new(Arc::clone(&schema_db));
+            let table_schemas: Vec<(String, Arc<schema::Table>)> = schema_db
+                .tables
+                .iter()
+                .map(|entry| (entry.key().clone(), Arc::clone(entry.value())))
+                .collect();
+
+            for (table_name, table_schema) in table_schemas {
+                let table_path = dir.join(&db_name).join(&table_schema.name);
+                let data_table = match fs.read(&table_path).await {
+                    Ok(bytes) => data::Table::from_jsonl(table_schema, &bytes)?,
+                    Err(err) if err.kind() == ErrorKind::NotFound => {
+                        data::Table::new(table_schema)
+                    }
+                    Err(err) => return Err(err.into()),
+                };
+                db.tables
+                    .insert(table_name, Arc::new(Mutex::new(data_table)));
+            }
+
+            dbs.insert(db_name, Arc::new(db));
+        }
+
         Ok(Self {
             dir,
             fs,
             schemas,
+            dbs,
             current_db: None,
         })
     }
@@ -72,14 +108,18 @@ impl Engine {
     }
 
     async fn execute_stmt(&mut self, stmt: Statement) -> Result<ExecutionResult> {
+        let bind_ctx = sema::BindContext {
+            schemas: &self.schemas,
+            current_db: self.current_db.as_ref().map(|db| db.schema.as_ref()),
+        };
+        let bound = stmt.bind(&bind_ctx)?;
+        let optimized = optimizer::optimize(bound);
         let mut ctx = execute::ExecutionContext {
             current_db: &mut self.current_db,
+            dbs: Arc::clone(&self.dbs),
             schemas: Arc::clone(&self.schemas),
         };
-        let bound = stmt.bind(&self.schemas)?;
-        let optimized = optimizer::optimize(bound);
-        execute::execute(&mut ctx, &optimized).await?;
-        Ok(ExecutionResult::Ok)
+        Ok(execute::execute(&mut ctx, &optimized).await?)
     }
 }
 
@@ -99,9 +139,13 @@ impl SqlEngine for Engine {
 
     fn dump_sema(&self, sql: &str) -> std::result::Result<String, BoxError> {
         let parsed = parse(sql)?;
+        let bind_ctx = sema::BindContext {
+            schemas: &self.schemas,
+            current_db: self.current_db.as_ref().map(|db| db.schema.as_ref()),
+        };
         let bound: Vec<sema::Statement> = parsed
             .into_iter()
-            .map(|stmt| stmt.bind(&self.schemas))
+            .map(|stmt| stmt.bind(&bind_ctx))
             .collect::<std::result::Result<_, _>>()
             .map_err(Error::from)?;
         Ok(format!("{bound:#?}"))
@@ -111,6 +155,34 @@ impl SqlEngine for Engine {
         self.fs.create_dir_all(&self.dir).await?;
         let bytes = serde_json::to_vec_pretty(&self.schemas)?;
         self.fs.write(&self.dir.join(SCHEMAS_FILE), &bytes).await?;
+
+        let db_dumps: Vec<(String, Vec<(String, Vec<u8>)>)> = self
+            .dbs
+            .iter()
+            .map(|db_entry| {
+                let db = db_entry.value();
+                let tables = db
+                    .tables
+                    .iter()
+                    .map(|table_entry| {
+                        let bytes = table_entry.value().lock().unwrap().to_jsonl()?;
+                        Ok((table_entry.key().clone(), bytes))
+                    })
+                    .collect::<std::result::Result<Vec<_>, serde_json::Error>>()?;
+                Ok((db.schema.name.clone(), tables))
+            })
+            .collect::<std::result::Result<Vec<_>, serde_json::Error>>()?;
+
+        for (db_name, tables) in db_dumps {
+            let db_dir = self.dir.join(&db_name);
+            self.fs.create_dir_all(&db_dir).await?;
+            for (table_name, table_bytes) in tables {
+                self.fs
+                    .write(&db_dir.join(table_name), &table_bytes)
+                    .await?;
+            }
+        }
+
         Ok(())
     }
 }

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dev-dependencies]
-data = { path = "../data" }
+data = { path = "../../data" }
 fs = { path = "../../fs" }
 oltp = { path = ".." }
 schema = { path = "../../schema" }

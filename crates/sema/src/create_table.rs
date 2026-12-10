@@ -1,11 +1,9 @@
-use schema::Schemas;
-
-use crate::{Bind, CreateTable, Error, Result, Statement, bind_ident};
+use crate::{Bind, BindContext, CreateTable, Error, Result, Statement, bind_ident, bind_value};
 
 impl Bind for sqlparser::ast::CreateTable {
     type Output = Statement;
 
-    fn bind(self, schemas: &Schemas) -> Result<Self::Output> {
+    fn bind(self, ctx: &BindContext<'_>) -> Result<Self::Output> {
         ensure_supported(&self)?;
 
         let name = bind_ident(&self.name, "create table")?;
@@ -15,7 +13,7 @@ impl Bind for sqlparser::ast::CreateTable {
             .into_iter()
             .enumerate()
             .map(|(idx, c)| {
-                let mut col = c.bind(schemas)?;
+                let mut col = c.bind(ctx)?;
                 col.idx = u16::try_from(idx).map_err(|_| {
                     Error::UnsupportedStatement("too many columns in create table".to_string())
                 })?;
@@ -34,8 +32,8 @@ impl Bind for sqlparser::ast::CreateTable {
 impl Bind for sqlparser::ast::ColumnDef {
     type Output = schema::Column;
 
-    fn bind(self, schemas: &Schemas) -> Result<Self::Output> {
-        let r#type = self.data_type.bind(schemas)?;
+    fn bind(self, ctx: &BindContext<'_>) -> Result<Self::Output> {
+        let r#type = self.data_type.bind(ctx)?;
         let options = self
             .options
             .into_iter()
@@ -63,7 +61,7 @@ impl Bind for sqlparser::ast::ColumnDef {
 impl Bind for sqlparser::ast::DataType {
     type Output = schema::DataType;
 
-    fn bind(self, _schemas: &Schemas) -> Result<Self::Output> {
+    fn bind(self, _ctx: &BindContext<'_>) -> Result<Self::Output> {
         use sqlparser::ast::{CharacterLength, DataType as AstDataType, TimezoneInfo};
 
         let unsupported = |dt: &AstDataType| {
@@ -147,7 +145,7 @@ fn bind_column_option(
         sqlparser::ast::ColumnOption::NotNull => Ok(schema::ColumnOption::NotNull),
         sqlparser::ast::ColumnOption::Default(expr) => match expr {
             sqlparser::ast::Expr::Value(val) => {
-                Ok(schema::ColumnOption::Default(bind_default_value(val.value, data_type)?))
+                Ok(schema::ColumnOption::Default(bind_value(val.value, data_type, "default")?))
             }
             _ => Err(Error::UnsupportedStatement(format!(
                 "default expression `{expr}` is not supported"
@@ -157,53 +155,6 @@ fn bind_column_option(
             "column option `{}` is not supported",
             opt.option
         ))),
-    }
-}
-
-fn bind_default_value(
-    val: sqlparser::ast::Value,
-    data_type: &schema::DataType,
-) -> Result<data::Value> {
-    use schema::{DataType, IntegerType, SignedSign};
-    use sqlparser::ast::Value as AstValue;
-
-    if matches!(val, AstValue::Null) {
-        return Ok(data::Value::Null);
-    }
-
-    let mismatch = |detail: &str| {
-        Error::UnsupportedStatement(format!(
-            "default value `{detail}` is not valid for column type `{data_type:?}`"
-        ))
-    };
-
-    match (data_type, val) {
-        (DataType::Boolean, AstValue::Boolean(b)) => Ok(data::Value::Bool(b)),
-        (DataType::Integer { sign, data_type: int_ty }, AstValue::Number(n, false)) => {
-            if matches!(sign, SignedSign::UnSigned) && n.starts_with('-') {
-                return Err(mismatch(&n));
-            }
-            match int_ty {
-                IntegerType::TinyInt => n.parse::<i8>().map(data::Value::TinyInt).map_err(|_| mismatch(&n)),
-                IntegerType::SmallInt => n.parse::<i16>().map(data::Value::SmallInt).map_err(|_| mismatch(&n)),
-                IntegerType::Int => n.parse::<i32>().map(data::Value::Int).map_err(|_| mismatch(&n)),
-                IntegerType::BigInt => n.parse::<i64>().map(data::Value::BigInt).map_err(|_| mismatch(&n)),
-            }
-        }
-        (DataType::Char(max_len), AstValue::SingleQuotedString(s)) => {
-            if s.len() > *max_len {
-                return Err(mismatch(&s));
-            }
-            Ok(data::Value::Char(s.into_boxed_str()))
-        }
-        (DataType::Varchar(max_len), AstValue::SingleQuotedString(s)) => {
-            if s.len() > *max_len {
-                return Err(mismatch(&s));
-            }
-            Ok(data::Value::VarChar(s))
-        }
-        (DataType::Text, AstValue::SingleQuotedString(s)) => Ok(data::Value::Text(s)),
-        (_, other) => Err(mismatch(&other.to_string())),
     }
 }
 

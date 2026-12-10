@@ -1,7 +1,9 @@
 [package]
-name = "data"
+name = "oltp-common"
 version.workspace = true
 edition.workspace = true
 
 [dependencies]
+dashmap.workspace = true
+data = { path = "../../data" }
 schema = { path = "../../schema" }

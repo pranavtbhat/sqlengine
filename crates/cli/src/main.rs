@@ -83,7 +83,7 @@ async fn execute_sql_batch(engine: &mut impl SqlEngine, sql: &str, print_stmt: b
 
     for stmt in stmts {
         if print_stmt {
-            println!("> {stmt};");
+            println!("{}", format!("> {stmt};").yellow());
         }
         let ok = print_execution_result(engine.execute_sql(stmt).await);
         if print_stmt {
