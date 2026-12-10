@@ -1,0 +1,10 @@
+[package]
+name = "execute"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+schema = { path = "../../schema" }
+sema = { path = "../../sema" }
+serde_json.workspace = true
+thiserror.workspace = true

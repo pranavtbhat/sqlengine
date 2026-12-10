@@ -1,10 +1,14 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/execute",
+    "crates/cli",
+    "crates/common",
+    "crates/fs",
     "crates/oltp",
-    "crates/oltp/cli",
-    "crates/optimizer",
+    "crates/oltp/data",
+    "crates/oltp/execute",
+    "crates/oltp/optimizer",
+    "crates/oltp/tests",
     "crates/schema",
     "crates/sema",
 ]
@@ -14,6 +18,7 @@ version = "0.1.0"
 edition = "2024"
 
 [workspace.dependencies]
+async-trait = "0.1"
 dashmap = { version = "6", features = ["serde"] }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1.0.157"

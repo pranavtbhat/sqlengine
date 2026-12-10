@@ -1,0 +1,11 @@
+[package]
+name = "oltp-tests"
+version.workspace = true
+edition.workspace = true
+
+[dev-dependencies]
+data = { path = "../data" }
+fs = { path = "../../fs" }
+oltp = { path = ".." }
+schema = { path = "../../schema" }
+tokio.workspace = true

@@ -1,0 +1,10 @@
+CREATE DATABASE IF NOT EXISTS crud;
+
+USE crud;
+
+CREATE TABLE IF NOT EXISTS 
+employees (
+    name    VARCHAR(32) NOT NULL
+);
+
+DROP TABLE employees;

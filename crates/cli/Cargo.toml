@@ -1,5 +1,5 @@
 [package]
-name = "oltp-cli"
+name = "cli"
 version.workspace = true
 edition.workspace = true
 
@@ -9,8 +9,9 @@ path = "src/main.rs"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
-oltp = { path = ".." }
+common = { path = "../common" }
+fs = { path = "../fs" }
+oltp = { path = "../oltp" }
 owo-colors = "4.4.2"
 rustyline = { version = "19.0.0", features = ["derive"] }
-serde_json.workspace = true
 tokio.workspace = true

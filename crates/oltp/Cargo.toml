@@ -4,9 +4,11 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-dashmap.workspace = true
-execute = { path = "../execute" }
-optimizer = { path = "../optimizer" }
+async-trait.workspace = true
+common = { path = "../common" }
+execute = { path = "execute" }
+fs = { path = "../fs" }
+optimizer = { path = "optimizer" }
 schema = { path = "../schema" }
 sema = { path = "../sema" }
 serde.workspace = true

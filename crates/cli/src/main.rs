@@ -1,7 +1,9 @@
 use std::borrow::Cow;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use clap::Parser;
+use common::{ExecutionResult, SqlEngine};
 use owo_colors::OwoColorize;
 use rustyline::error::ReadlineError;
 use rustyline::highlight::Highlighter;
@@ -53,13 +55,43 @@ fn parse_cmd_sql(rest: &str) -> &str {
     }
 }
 
-fn print_json_result(res: oltp::Result<serde_json::Value>) {
+fn print_execution_result(res: ExecutionResult) -> bool {
     match res {
-        Ok(value) => match serde_json::to_string_pretty(&value) {
-            Ok(pretty) => println!("{pretty}"),
-            Err(err) => eprintln!("{} {err}", "error:".red().bold()),
-        },
-        Err(err) => eprintln!("{} {err}", "error:".red().bold()),
+        ExecutionResult::Ok => {
+            println!("{}", "OK".green());
+            true
+        }
+        ExecutionResult::Error(err) => {
+            eprintln!("{} {}", "error:".red().bold(), err.red());
+            false
+        }
+        ExecutionResult::Table(table) => {
+            println!("{table}");
+            true
+        }
+    }
+}
+
+async fn execute_sql_batch(engine: &mut impl SqlEngine, sql: &str, print_stmt: bool) {
+    let stmts = match common::parse(sql) {
+        Ok(stmts) => stmts,
+        Err(err) => {
+            eprintln!("{} {}", "error:".red().bold(), err.red());
+            return;
+        }
+    };
+
+    for stmt in stmts {
+        if print_stmt {
+            println!("> {stmt};");
+        }
+        let ok = print_execution_result(engine.execute_sql(stmt).await);
+        if print_stmt {
+            println!();
+        }
+        if !ok {
+            break;
+        }
     }
 }
 
@@ -70,17 +102,17 @@ fn main() -> rustyline::Result<()> {
 
 async fn async_main() -> rustyline::Result<()> {
     let args = Args::parse();
-    let mut engine = oltp::Engine::bootstrap(DATA_DIR)
+    let mut engine = oltp::Engine::bootstrap(DATA_DIR, Arc::new(fs::TokioFs))
         .await
         .expect("failed to bootstrap sql engine");
 
     if let Some(script_path) = args.script {
         match tokio::fs::read_to_string(&script_path).await {
-            Ok(sql) => print_json_result(engine.execute_sql(&sql).await),
-            Err(err) => eprintln!("{} {err}", "error:".red().bold()),
+            Ok(sql) => execute_sql_batch(&mut engine, &sql, true).await,
+            Err(err) => eprintln!("{} {}", "error:".red().bold(), err.red()),
         }
         if let Err(err) = engine.shutdown().await {
-            eprintln!("{} {err}", "error:".red().bold());
+            eprintln!("{} {}", "error:".red().bold(), err.red());
         }
         return Ok(());
     }
@@ -99,7 +131,7 @@ async fn async_main() -> rustyline::Result<()> {
     println!("{}", "sqlengine REPL".cyan().bold());
     println!(
         "{}",
-        "Type 'help' for commands, 'exit' or Ctrl-D to exit.".dimmed()
+        "Type '.help' for commands, '.exit' or Ctrl-D to exit.".dimmed()
     );
 
     loop {
@@ -110,32 +142,32 @@ async fn async_main() -> rustyline::Result<()> {
                     continue;
                 }
                 match trimmed {
-                    "exit" => {
+                    ".exit" => {
                         println!("{}", "bye".dimmed());
                         break;
                     }
-                    "help" => {
+                    ".help" => {
                         println!("{}", "Commands:".cyan().bold());
-                        println!("  {}        Print this list of commands", "help".bold());
-                        println!("  {}    Dump parsed AST for SQL", "ast-dump".bold());
-                        println!("  {}   Dump semantic IR for SQL", "sema-dump".bold());
-                        println!("  {}        Exit the REPL", "exit".bold());
+                        println!("  {}        Print this list of commands", ".help".bold());
+                        println!("  {}    Dump parsed AST for SQL", ".ast-dump".bold());
+                        println!("  {}   Dump semantic IR for SQL", ".sema-dump".bold());
+                        println!("  {}        Exit the REPL", ".exit".bold());
                     }
-                    _ if trimmed.starts_with("ast-dump") => {
-                        let sql = parse_cmd_sql(&trimmed["ast-dump".len()..]);
+                    _ if trimmed.starts_with(".ast-dump") => {
+                        let sql = parse_cmd_sql(&trimmed[".ast-dump".len()..]);
                         match engine.dump_ast(sql) {
                             Ok(ast) => println!("{ast}"),
-                            Err(err) => eprintln!("{} {err}", "error:".red().bold()),
+                            Err(err) => eprintln!("{} {}", "error:".red().bold(), err.red()),
                         }
                     }
-                    _ if trimmed.starts_with("sema-dump") => {
-                        let sql = parse_cmd_sql(&trimmed["sema-dump".len()..]);
+                    _ if trimmed.starts_with(".sema-dump") => {
+                        let sql = parse_cmd_sql(&trimmed[".sema-dump".len()..]);
                         match engine.dump_sema(sql) {
                             Ok(sema) => println!("{sema}"),
-                            Err(err) => eprintln!("{} {err}", "error:".red().bold()),
+                            Err(err) => eprintln!("{} {}", "error:".red().bold(), err.red()),
                         }
                     }
-                    _ => print_json_result(engine.execute_sql(trimmed).await),
+                    _ => execute_sql_batch(&mut engine, trimmed, false).await,
                 }
             }
             Err(ReadlineError::Interrupted) => {
@@ -146,14 +178,14 @@ async fn async_main() -> rustyline::Result<()> {
                 break;
             }
             Err(err) => {
-                eprintln!("{} {err}", "error:".red().bold());
+                eprintln!("{} {}", "error:".red().bold(), err.red());
                 break;
             }
         }
     }
 
     if let Err(err) = engine.shutdown().await {
-        eprintln!("{} {err}", "error:".red().bold());
+        eprintln!("{} {}", "error:".red().bold(), err.red());
     }
 
     if let Some(ref path) = hist_path {

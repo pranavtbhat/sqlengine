@@ -2,11 +2,11 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use dashmap::DashMap;
-use schema::Db;
+pub use common::{BoxError, ExecutionResult, SqlEngine};
+use fs::Filesystem;
+use schema::{Db, Schemas};
 use sema::Bind;
 use serde::Serialize;
-use serde_json::Value;
 use sqlparser::ast::Statement;
 use sqlparser::parser::ParserError;
 
@@ -20,6 +20,8 @@ pub enum Error {
     Serde(#[from] serde_json::Error),
     #[error("semantic error: {0}")]
     Sema(#[from] sema::Error),
+    #[error("execution error: {0}")]
+    Execute(#[from] execute::Error),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -37,53 +39,79 @@ const SCHEMAS_FILE: &str = "SCHEMAS";
 pub struct Engine {
     #[serde(skip)]
     dir: PathBuf,
-    schemas: DashMap<String, Arc<Db>>,
+    #[serde(skip)]
+    fs: Arc<dyn Filesystem>,
+    schemas: Arc<Schemas>,
+    #[serde(skip)]
+    current_db: Option<Arc<Db>>,
 }
 
 impl Engine {
-    pub async fn bootstrap(dir: impl AsRef<Path>) -> Result<Self> {
+    pub async fn bootstrap(dir: impl AsRef<Path>, fs: Arc<dyn Filesystem>) -> Result<Self> {
         let dir = dir.as_ref().to_path_buf();
-        let schemas = match tokio::fs::read(dir.join(SCHEMAS_FILE)).await {
-            Ok(bytes) => serde_json::from_slice(&bytes)?,
-            Err(err) if err.kind() == ErrorKind::NotFound => DashMap::new(),
+        let schemas = match fs.read(&dir.join(SCHEMAS_FILE)).await {
+            Ok(bytes) => Arc::new(serde_json::from_slice(&bytes)?),
+            Err(err) if err.kind() == ErrorKind::NotFound => Arc::new(Schemas::default()),
             Err(err) => return Err(err.into()),
         };
 
-        Ok(Self { dir, schemas })
+        Ok(Self {
+            dir,
+            fs,
+            schemas,
+            current_db: None,
+        })
     }
 
-    pub async fn shutdown(self) -> Result<()> {
-        tokio::fs::create_dir_all(&self.dir).await?;
-        let bytes = serde_json::to_vec_pretty(&self.schemas)?;
-        tokio::fs::write(self.dir.join(SCHEMAS_FILE), bytes).await?;
-        Ok(())
+    pub fn schemas(&self) -> &Arc<Schemas> {
+        &self.schemas
     }
 
-    pub fn dump_ast(&self, sql: &str) -> Result<String> {
+    pub fn current_db(&self) -> Option<&Arc<Db>> {
+        self.current_db.as_ref()
+    }
+
+    async fn execute_stmt(&mut self, stmt: Statement) -> Result<ExecutionResult> {
+        let mut ctx = execute::ExecutionContext {
+            current_db: &mut self.current_db,
+            schemas: Arc::clone(&self.schemas),
+        };
+        let bound = stmt.bind(&self.schemas)?;
+        let optimized = optimizer::optimize(bound);
+        execute::execute(&mut ctx, &optimized).await?;
+        Ok(ExecutionResult::Ok)
+    }
+}
+
+#[async_trait::async_trait]
+impl SqlEngine for Engine {
+    async fn execute_sql(&mut self, stmt: Statement) -> ExecutionResult {
+        match self.execute_stmt(stmt).await {
+            Ok(res) => res,
+            Err(err) => ExecutionResult::Error(Box::new(err)),
+        }
+    }
+
+    fn dump_ast(&self, sql: &str) -> std::result::Result<String, BoxError> {
         let parsed = parse(sql)?;
         Ok(format!("{parsed:#?}"))
     }
 
-    pub fn dump_sema(&self, sql: &str) -> Result<String> {
+    fn dump_sema(&self, sql: &str) -> std::result::Result<String, BoxError> {
         let parsed = parse(sql)?;
         let bound: Vec<sema::Statement> = parsed
             .into_iter()
-            .map(Bind::bind)
-            .collect::<std::result::Result<_, _>>()?;
+            .map(|stmt| stmt.bind(&self.schemas))
+            .collect::<std::result::Result<_, _>>()
+            .map_err(Error::from)?;
         Ok(format!("{bound:#?}"))
     }
 
-    pub async fn execute_sql(&mut self, sql: &str) -> Result<Value> {
-        let parsed = parse(sql)?;
-        let mut last = Value::Null;
-
-        for stmt in parsed {
-            let bound = stmt.bind()?;
-            let optimized = optimizer::optimize(bound);
-            last = execute::execute(optimized).await;
-        }
-
-        Ok(last)
+    async fn shutdown(self) -> std::result::Result<(), BoxError> {
+        self.fs.create_dir_all(&self.dir).await?;
+        let bytes = serde_json::to_vec_pretty(&self.schemas)?;
+        self.fs.write(&self.dir.join(SCHEMAS_FILE), &bytes).await?;
+        Ok(())
     }
 }
 

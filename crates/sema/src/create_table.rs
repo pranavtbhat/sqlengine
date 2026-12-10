@@ -1,43 +1,58 @@
-use crate::{Bind, CreateTable, Error, Result, Statement};
+use schema::Schemas;
+
+use crate::{Bind, CreateTable, Error, Result, Statement, bind_ident};
 
 impl Bind for sqlparser::ast::CreateTable {
     type Output = Statement;
 
-    fn bind(self) -> Result<Self::Output> {
+    fn bind(self, schemas: &Schemas) -> Result<Self::Output> {
         ensure_supported(&self)?;
 
-        let name = match self.name.0.as_slice() {
-            [sqlparser::ast::ObjectNamePart::Identifier(ident)] => ident.value.clone(),
-            _ => {
-                return Err(Error::UnsupportedStatement(format!(
-                    "table name `{}` on create table is not supported",
-                    self.name
-                )));
-            }
-        };
+        let name = bind_ident(&self.name, "create table")?;
 
         let columns = self
             .columns
             .into_iter()
-            .map(Bind::bind)
+            .enumerate()
+            .map(|(idx, c)| {
+                let mut col = c.bind(schemas)?;
+                col.idx = u16::try_from(idx).map_err(|_| {
+                    Error::UnsupportedStatement("too many columns in create table".to_string())
+                })?;
+                Ok(col)
+            })
             .collect::<Result<Vec<_>>>()?;
 
-        Ok(Statement::CreateTable(CreateTable { name, columns }))
+        Ok(Statement::CreateTable(CreateTable {
+            name,
+            if_not_exists: self.if_not_exists,
+            columns,
+        }))
     }
 }
 
 impl Bind for sqlparser::ast::ColumnDef {
     type Output = schema::Column;
 
-    fn bind(self) -> Result<Self::Output> {
-        let r#type = self.data_type.bind()?;
+    fn bind(self, schemas: &Schemas) -> Result<Self::Output> {
+        let r#type = self.data_type.bind(schemas)?;
         let options = self
             .options
             .into_iter()
-            .map(Bind::bind)
+            .map(|o| bind_column_option(o, &r#type))
             .collect::<Result<Vec<_>>>()?;
 
+        let has_not_null = options.contains(&schema::ColumnOption::NotNull);
+        let has_null_default = options.contains(&schema::ColumnOption::Default(data::Value::Null));
+        if has_not_null && has_null_default {
+            return Err(Error::UnsupportedStatement(format!(
+                "column `{}` cannot be NOT NULL with a NULL default",
+                self.name.value
+            )));
+        }
+
         Ok(schema::Column {
+            idx: 0,
             name: self.name.value,
             r#type,
             options,
@@ -48,33 +63,42 @@ impl Bind for sqlparser::ast::ColumnDef {
 impl Bind for sqlparser::ast::DataType {
     type Output = schema::DataType;
 
-    fn bind(self) -> Result<Self::Output> {
-        use sqlparser::ast::{CharacterLength, DataType as AstDataType, ExactNumberInfo, TimezoneInfo};
+    fn bind(self, _schemas: &Schemas) -> Result<Self::Output> {
+        use sqlparser::ast::{CharacterLength, DataType as AstDataType, TimezoneInfo};
 
         let unsupported = |dt: &AstDataType| {
             Error::UnsupportedStatement(format!("data type `{dt}` is not supported"))
         };
 
+        let int = |sign, data_type| {
+            Ok(schema::DataType::Integer { sign, data_type })
+        };
+
         match &self {
             AstDataType::Bool | AstDataType::Boolean => Ok(schema::DataType::Boolean),
-            AstDataType::TinyInt(None) => Ok(schema::DataType::TinyInt),
-            AstDataType::SmallInt(None) | AstDataType::Int2(None) => Ok(schema::DataType::SmallInt),
+            AstDataType::TinyInt(None) => int(schema::SignedSign::Signed, schema::IntegerType::TinyInt),
+            AstDataType::TinyIntUnsigned(None) => {
+                int(schema::SignedSign::UnSigned, schema::IntegerType::TinyInt)
+            }
+            AstDataType::SmallInt(None) | AstDataType::Int2(None) => {
+                int(schema::SignedSign::Signed, schema::IntegerType::SmallInt)
+            }
+            AstDataType::SmallIntUnsigned(None) | AstDataType::Int2Unsigned(None) => {
+                int(schema::SignedSign::UnSigned, schema::IntegerType::SmallInt)
+            }
             AstDataType::Int(None) | AstDataType::Integer(None) | AstDataType::Int4(None) => {
-                Ok(schema::DataType::Int)
+                int(schema::SignedSign::Signed, schema::IntegerType::Int)
             }
-            AstDataType::BigInt(None) | AstDataType::Int8(None) => Ok(schema::DataType::BigInt),
-            AstDataType::Float(ExactNumberInfo::None) | AstDataType::Real | AstDataType::Float4 => {
-                Ok(schema::DataType::Float)
+            AstDataType::IntUnsigned(None)
+            | AstDataType::IntegerUnsigned(None)
+            | AstDataType::Int4Unsigned(None) => {
+                int(schema::SignedSign::UnSigned, schema::IntegerType::Int)
             }
-            AstDataType::Double(ExactNumberInfo::None)
-            | AstDataType::DoublePrecision
-            | AstDataType::Float8 => Ok(schema::DataType::Double),
-            AstDataType::Decimal(ExactNumberInfo::PrecisionAndScale(p, s))
-            | AstDataType::Numeric(ExactNumberInfo::PrecisionAndScale(p, s))
-            | AstDataType::Dec(ExactNumberInfo::PrecisionAndScale(p, s)) => {
-                let precision = usize::try_from(*p).map_err(|_| unsupported(&self))?;
-                let scale = usize::try_from(*s).map_err(|_| unsupported(&self))?;
-                Ok(schema::DataType::Decimal { precision, scale })
+            AstDataType::BigInt(None) | AstDataType::Int8(None) => {
+                int(schema::SignedSign::Signed, schema::IntegerType::BigInt)
+            }
+            AstDataType::BigIntUnsigned(None) | AstDataType::Int8Unsigned(None) => {
+                int(schema::SignedSign::UnSigned, schema::IntegerType::BigInt)
             }
             AstDataType::Char(Some(CharacterLength::IntegerLength { length, unit: None }))
             | AstDataType::Character(Some(CharacterLength::IntegerLength {
@@ -102,35 +126,84 @@ impl Bind for sqlparser::ast::DataType {
             AstDataType::Timestamp(None, TimezoneInfo::None) | AstDataType::Datetime(None) => {
                 Ok(schema::DataType::TimeStamp)
             }
-            AstDataType::Interval {
-                fields: None,
-                precision: None,
-            } => Ok(schema::DataType::Interval),
-            AstDataType::Blob(None) => Ok(schema::DataType::Blob),
             AstDataType::Bytea => Ok(schema::DataType::ByteA),
             _ => Err(unsupported(&self)),
         }
     }
 }
 
-impl Bind for sqlparser::ast::ColumnOptionDef {
-    type Output = schema::ColumnOption;
+fn bind_column_option(
+    opt: sqlparser::ast::ColumnOptionDef,
+    data_type: &schema::DataType,
+) -> Result<schema::ColumnOption> {
+    if opt.name.is_some() {
+        return Err(Error::UnsupportedStatement(format!(
+            "named column option `{opt}` is not supported"
+        )));
+    }
 
-    fn bind(self) -> Result<Self::Output> {
-        if self.name.is_some() {
-            return Err(Error::UnsupportedStatement(format!(
-                "named column option `{self}` is not supported"
-            )));
-        }
-
-        match self.option {
-            sqlparser::ast::ColumnOption::Null => Ok(schema::ColumnOption::Null),
-            sqlparser::ast::ColumnOption::NotNull => Ok(schema::ColumnOption::NotNull),
+    match opt.option {
+        sqlparser::ast::ColumnOption::Null => Ok(schema::ColumnOption::Null),
+        sqlparser::ast::ColumnOption::NotNull => Ok(schema::ColumnOption::NotNull),
+        sqlparser::ast::ColumnOption::Default(expr) => match expr {
+            sqlparser::ast::Expr::Value(val) => {
+                Ok(schema::ColumnOption::Default(bind_default_value(val.value, data_type)?))
+            }
             _ => Err(Error::UnsupportedStatement(format!(
-                "column option `{}` is not supported",
-                self.option
+                "default expression `{expr}` is not supported"
             ))),
+        },
+        _ => Err(Error::UnsupportedStatement(format!(
+            "column option `{}` is not supported",
+            opt.option
+        ))),
+    }
+}
+
+fn bind_default_value(
+    val: sqlparser::ast::Value,
+    data_type: &schema::DataType,
+) -> Result<data::Value> {
+    use schema::{DataType, IntegerType, SignedSign};
+    use sqlparser::ast::Value as AstValue;
+
+    if matches!(val, AstValue::Null) {
+        return Ok(data::Value::Null);
+    }
+
+    let mismatch = |detail: &str| {
+        Error::UnsupportedStatement(format!(
+            "default value `{detail}` is not valid for column type `{data_type:?}`"
+        ))
+    };
+
+    match (data_type, val) {
+        (DataType::Boolean, AstValue::Boolean(b)) => Ok(data::Value::Bool(b)),
+        (DataType::Integer { sign, data_type: int_ty }, AstValue::Number(n, false)) => {
+            if matches!(sign, SignedSign::UnSigned) && n.starts_with('-') {
+                return Err(mismatch(&n));
+            }
+            match int_ty {
+                IntegerType::TinyInt => n.parse::<i8>().map(data::Value::TinyInt).map_err(|_| mismatch(&n)),
+                IntegerType::SmallInt => n.parse::<i16>().map(data::Value::SmallInt).map_err(|_| mismatch(&n)),
+                IntegerType::Int => n.parse::<i32>().map(data::Value::Int).map_err(|_| mismatch(&n)),
+                IntegerType::BigInt => n.parse::<i64>().map(data::Value::BigInt).map_err(|_| mismatch(&n)),
+            }
         }
+        (DataType::Char(max_len), AstValue::SingleQuotedString(s)) => {
+            if s.len() > *max_len {
+                return Err(mismatch(&s));
+            }
+            Ok(data::Value::Char(s.into_boxed_str()))
+        }
+        (DataType::Varchar(max_len), AstValue::SingleQuotedString(s)) => {
+            if s.len() > *max_len {
+                return Err(mismatch(&s));
+            }
+            Ok(data::Value::VarChar(s))
+        }
+        (DataType::Text, AstValue::SingleQuotedString(s)) => Ok(data::Value::Text(s)),
+        (_, other) => Err(mismatch(&other.to_string())),
     }
 }
 
@@ -142,7 +215,7 @@ fn ensure_supported(stmt: &sqlparser::ast::CreateTable) -> Result<()> {
         external,
         dynamic,
         global,
-        if_not_exists,
+        if_not_exists: _,
         transient,
         volatile,
         iceberg,
@@ -208,7 +281,6 @@ fn ensure_supported(stmt: &sqlparser::ast::CreateTable) -> Result<()> {
         (*external, "external"),
         (*dynamic, "dynamic"),
         (global.is_some(), "global"),
-        (*if_not_exists, "if_not_exists"),
         (*transient, "transient"),
         (*volatile, "volatile"),
         (*iceberg, "iceberg"),

@@ -4,4 +4,4 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-sema = { path = "../sema" }
+sema = { path = "../../sema" }

@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+data = { path = "../oltp/data" }
 schema = { path = "../schema" }
 serde.workspace = true
 sqlparser.workspace = true

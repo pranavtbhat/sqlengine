@@ -1,8 +1,8 @@
 [package]
-name = "execute"
+name = "common"
 version.workspace = true
 edition.workspace = true
 
 [dependencies]
-sema = { path = "../sema" }
-serde_json.workspace = true
+async-trait.workspace = true
+sqlparser.workspace = true
